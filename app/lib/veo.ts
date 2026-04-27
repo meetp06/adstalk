@@ -114,6 +114,17 @@ export class VeoRAIFilterError extends Error {
 }
 
 /**
+ * Thrown when the Veo quota is fully exhausted (billing/plan limit).
+ * This is NOT a temporary rate limit — retrying won't help.
+ */
+export class VeoQuotaExhaustedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VeoQuotaExhaustedError";
+  }
+}
+
+/**
  * Core video generation call — sends the request, polls, downloads.
  * Retries on 429 rate-limit errors with exponential backoff.
  */
@@ -125,11 +136,14 @@ async function callVeo(
 ): Promise<VideoClipResult> {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      if (env.COLAB_API_BASE_URL) {
-        return await callColabVideo(prompt, referenceImages);
-      }
       return await callVeoOnce(client, prompt, referenceImages);
     } catch (err) {
+      // Quota exhaustion is non-retryable — fail fast
+      if (isQuotaExhaustedError(err)) {
+        console.error("[veo] Quota exhausted — not retrying. Check plan/billing.");
+        throw new VeoQuotaExhaustedError(err instanceof Error ? err.message : "Quota exhausted");
+      }
+
       const is429 = err instanceof Error
         && (err.message.includes("429") || err.message.includes("RESOURCE_EXHAUSTED"));
       if (!is429 || attempt === maxRetries) throw err;
@@ -208,59 +222,7 @@ async function callVeoOnce(
   return { videoUrl: video.video?.uri ?? localPath, localPath };
 }
 
-/**
- * Fallback to custom Colab API endpoint for video generation.
- * Expects the API to accept `{ prompt, referenceImages }` and return `{ videoUrl: "..." }`.
- * Adjust payload format here as your Colab API requires.
- */
-async function callColabVideo(
-  prompt: string,
-  referenceImages: VideoGenerationReferenceImage[] = []
-): Promise<VideoClipResult> {
-  console.log("[colab] Calling custom Colab API for video generation...");
-  const body = {
-    prompt,
-    referenceImages: referenceImages.map(r => r.image?.imageBytes) // Pass base64 strings if needed
-  };
 
-  const response = await fetch(`${env.COLAB_API_BASE_URL}/generate-video`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(env.COLAB_API_KEY ? { "Authorization": `Bearer ${env.COLAB_API_KEY}` } : {})
-    },
-    body: JSON.stringify(body)
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Colab API error: ${response.status} ${errText}`);
-  }
-
-  const data = await response.json() as { videoUrl: string };
-  if (!data.videoUrl) {
-    throw new Error("Colab API didn't return a videoUrl. You might need to adjust the parser.");
-  }
-  
-  // Resolve relative URLs (e.g. /files/clip.mp4) against the Colab base URL
-  let fullVideoUrl = data.videoUrl;
-  if (fullVideoUrl.startsWith("/")) {
-    fullVideoUrl = `${env.COLAB_API_BASE_URL}${fullVideoUrl}`;
-  }
-
-  console.log("[colab] Downloading video from:", fullVideoUrl);
-  const videoBufferResponse = await fetch(fullVideoUrl);
-  const videoBuffer = await videoBufferResponse.arrayBuffer();
-  
-  const tmpDir = path.join(os.tmpdir(), "interdimensional-cable");
-  fs.mkdirSync(tmpDir, { recursive: true });
-  const fileName = `colab-clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`;
-  const localPath = path.join(tmpDir, fileName);
-  fs.writeFileSync(localPath, Buffer.from(videoBuffer));
-  console.log("[colab] Video saved to:", localPath, `(${videoBuffer.byteLength} bytes)`);
-
-  return { videoUrl: fullVideoUrl, localPath };
-}
 
 /**
  * Generates a video clip using Google's Veo 3.1 model.
@@ -329,11 +291,14 @@ async function callVeoInterpolated(
 ): Promise<VideoClipResult> {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      if (env.COLAB_API_BASE_URL) {
-        return await callColabVideoInterpolated(prompt, firstFrameBytes, lastFrameBytes);
-      }
       return await callVeoInterpolatedOnce(client, prompt, firstFrameBytes, lastFrameBytes);
     } catch (err) {
+      // Quota exhaustion is non-retryable — fail fast
+      if (isQuotaExhaustedError(err)) {
+        console.error("[veo] Quota exhausted — not retrying. Check plan/billing.");
+        throw new VeoQuotaExhaustedError(err instanceof Error ? err.message : "Quota exhausted");
+      }
+
       const is429 = err instanceof Error
         && (err.message.includes("429") || err.message.includes("RESOURCE_EXHAUSTED"));
       if (!is429 || attempt === maxRetries) throw err;
@@ -417,56 +382,7 @@ async function callVeoInterpolatedOnce(
   return { videoUrl: video.video?.uri ?? localPath, localPath };
 }
 
-/**
- * Fallback to custom Colab API for interpolated video generation.
- */
-async function callColabVideoInterpolated(
-  prompt: string,
-  firstFrameBytes: string,
-  lastFrameBytes: string
-): Promise<VideoClipResult> {
-  console.log("[colab] Calling custom Colab API for interpolated video generation...");
-  const body = {
-    prompt,
-    firstFrame: firstFrameBytes,
-    lastFrame: lastFrameBytes
-  };
 
-  const response = await fetch(`${env.COLAB_API_BASE_URL}/generate-video-interpolated`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(env.COLAB_API_KEY ? { "Authorization": `Bearer ${env.COLAB_API_KEY}` } : {})
-    },
-    body: JSON.stringify(body)
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Colab API error: ${response.status} ${errText}`);
-  }
-
-  const data = await response.json() as { videoUrl: string };
-  if (!data.videoUrl) {
-    throw new Error("Colab API didn't return a videoUrl.");
-  }
-  
-  let fullVideoUrl = data.videoUrl;
-  if (fullVideoUrl.startsWith("/")) {
-    fullVideoUrl = `${env.COLAB_API_BASE_URL}${fullVideoUrl}`;
-  }
-
-  const videoBufferResponse = await fetch(fullVideoUrl);
-  const videoBuffer = await videoBufferResponse.arrayBuffer();
-  
-  const tmpDir = path.join(os.tmpdir(), "interdimensional-cable");
-  fs.mkdirSync(tmpDir, { recursive: true });
-  const fileName = `colab-clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`;
-  const localPath = path.join(tmpDir, fileName);
-  fs.writeFileSync(localPath, Buffer.from(videoBuffer));
-
-  return { videoUrl: data.videoUrl, localPath };
-}
 
 /**
  * Generate text using Gemini LLM for research and scripting.
@@ -480,11 +396,6 @@ export async function generateText(
 ): Promise<string> {
   console.log("[gemini] generateText called, prompt length:", prompt.length, "| googleSearch:", useGoogleSearch);
   
-  if (env.COLAB_API_BASE_URL) {
-    console.log("[colab] Routing request to custom Colab OpenAI endpoint...");
-    return await generateTextColab(prompt, systemInstruction);
-  }
-
   const client = getClient();
 
   const response = await client.models.generateContent({
@@ -518,42 +429,15 @@ export async function generateText(
 }
 
 /**
- * Fallback to an OpenAI-compatible text generation API on Colab.
- * E.g., vLLM or text-generation-webui
+ * Detects billing/plan quota exhaustion (not temporary rate limits).
+ * Quota errors include phrases like "exceeded your current quota" — these
+ * won't resolve with retries; the user must wait for quota reset or upgrade.
  */
-async function generateTextColab(prompt: string, systemInstruction?: string): Promise<string> {
-  const url = `${env.COLAB_API_BASE_URL}/v1/chat/completions`;
-  const messages = [];
-
-  if (systemInstruction) {
-    messages.push({ role: "system", content: systemInstruction });
-  }
-  messages.push({ role: "user", content: prompt });
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(env.COLAB_API_KEY ? { "Authorization": `Bearer ${env.COLAB_API_KEY}` } : {})
-    },
-    body: JSON.stringify({
-      model: "open-source-model", // Or dynamic
-      messages,
-      temperature: 0.9,
-      max_tokens: 8192
-    })
-  });
-
-  if (!response.ok) {
-    const err = await response.text();
-    throw new Error(`Colab LLM error: ${response.status} ${err}`);
-  }
-
-  const data = await response.json();
-  const text = data.choices?.[0]?.message?.content;
-  if (!text) {
-    throw new Error("Colab LLM didn't return text in OpenAI format.");
-  }
-
-  return text;
+function isQuotaExhaustedError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return msg.includes("exceeded your current quota")
+    || msg.includes("billing")
+    || (msg.includes("resource_exhausted") && msg.includes("quota"));
 }
+

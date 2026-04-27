@@ -32,8 +32,8 @@ export interface PlaybackAsset {
  * throw at runtime with a helpful message instead of crashing at startup.
  */
 function createMuxClient(): Mux | null {
-  if (!env.MUX_TOKEN_ID || !env.MUX_TOKEN_SECRET) {
-    console.warn("⚠ MUX_TOKEN_ID / MUX_TOKEN_SECRET not set — Mux features disabled. Videos will be served locally.");
+  if (!env.MUX_TOKEN_ID || !env.MUX_TOKEN_SECRET || env.MUX_TOKEN_ID === "dummy") {
+    console.warn("⚠ MUX_TOKEN_ID / MUX_TOKEN_SECRET not set (or dummy) — Mux features disabled. Videos will be served locally.");
     return null;
   }
   return new Mux({

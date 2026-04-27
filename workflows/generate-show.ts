@@ -4,6 +4,7 @@ import type { GenerationStepId } from "@/app/create/[showId]/constants";
 
 import { closeStream, sleepMs, writeToStream } from "./workflow-progress";
 
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
@@ -25,6 +26,14 @@ interface TranscriptSegment {
   text: string;
   startTime: number;
   endTime: number;
+}
+
+interface AnchorClipResult {
+  useFrameChaining: boolean;
+  firstFramePath: string | null;
+  lastFramePath: string | null;
+  framingClipPath: string | null;
+  refImageSlug: string | null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -63,10 +72,27 @@ export async function generateShowWorkflow(
     completedSteps.push("script");
     console.log("[workflow] Script step completed");
 
-    console.log("[workflow] Starting frame-chain + generate-clips step");
-    await frameChainAndGenerateClipsStep(progress, showId);
+    console.log("[workflow] Starting anchor clip step");
+    const anchorResult = await generateAnchorClipStep(progress, showId);
+    console.log("[workflow] Anchor step done, chaining:", anchorResult.useFrameChaining);
+
+    console.log("[workflow] Creating clip records");
+    const clipIds = await createClipRecordsStep(progress, showId);
+    console.log("[workflow] Created", clipIds.length, "clip records");
+
+    for (let i = 0; i < clipIds.length; i++) {
+      console.log("[workflow] Generating clip", i + 1, "of", clipIds.length);
+      await generateSingleClipStep(
+        showId, clipIds[i],
+        anchorResult.firstFramePath, anchorResult.lastFramePath,
+        anchorResult.useFrameChaining, anchorResult.refImageSlug,
+      );
+    }
+
+    console.log("[workflow] Finalizing clips");
+    await finalizeClipsStep(progress, showId, anchorResult);
     completedSteps.push("generate-clips");
-    console.log("[workflow] Generate-clips step completed");
+    console.log("[workflow] Generate-clips completed");
 
     console.log("[workflow] Starting stitch step");
     await stitchStep(progress, showId);
@@ -217,7 +243,7 @@ async function scriptStep(
   const hosts = template.hosts as Array<{ name: string; personality: string; position?: string }>;
   // HARDCODED BUDGET LIMIT: 15 SECONDS MAX
   const durationSec = 15; // show.durationSeconds;
-  const clipCount = 2; // Math.ceil(durationSec / 8);
+  const clipCount = 1; // Reduced to 1 to conserve Veo quota (10 RPD limit)
 
   let scriptPrompt: string;
 
@@ -313,27 +339,82 @@ Format your response as JSON array:
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Step 3: Generate Video Clips
+// Step 3a: Generate Anchor Clip (frame chaining)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Orchestrates frame chaining (if enabled) followed by clip generation.
- * When frame chaining is ON:
- *   1. Generates an anchor clip with reference images
- *   2. Extracts first + last frames
- *   3. Uses those frames for interpolated content clip generation
- * When OFF: generates clips with reference images directly (existing behavior).
- */
-async function frameChainAndGenerateClipsStep(
+async function generateAnchorClipStep(
   progress: WritableStream<ProgressEvent>,
   showId: string,
-): Promise<void> {
+): Promise<AnchorClipResult> {
   "use step";
 
   const { eq } = await import("drizzle-orm");
   const { db, schema } = await getDb();
-  const { generateVideoClip, generateVideoClipInterpolated } = await import("@/app/lib/veo");
-  const { extractFrame, cleanupTempFiles } = await import("@/app/lib/stitch");
+
+  const show = await db.query.generatedShows.findFirst({
+    where: eq(schema.generatedShows.id, showId),
+  });
+  if (!show) throw new Error("Show not found");
+
+  const template = await db.query.showTemplates.findFirst({
+    where: eq(schema.showTemplates.id, show.templateId),
+  });
+  if (!template) throw new Error("Template not found");
+
+  const refSlug = referenceImageSlug(template.referenceImageUrl);
+
+  if (!show.useFrameChaining) {
+    return { useFrameChaining: false, firstFramePath: null, lastFramePath: null, framingClipPath: null, refImageSlug: refSlug };
+  }
+
+  const { generateVideoClip } = await import("@/app/lib/veo");
+  const { extractFrame } = await import("@/app/lib/stitch");
+
+  await writeToStream(progress, { type: "current", step: "frame-chain" });
+  await db.update(schema.generatedShows)
+    .set({ status: "framing" })
+    .where(eq(schema.generatedShows.id, showId));
+
+  const sanitizedNotes = sanitizeNotesForVeo(template.notes ?? "");
+  let framingPrompt = "A professional late-night talk show set. ";
+  if (template.showType === "conversation") {
+    framingPrompt += "Two hosts sit behind a news desk with a world map graphic behind them. The hosts are having an animated conversation. ";
+  } else {
+    framingPrompt += "A single host behind a desk with a colorful graphic behind them. The host is delivering a monologue. ";
+  }
+  framingPrompt += `Style: ${sanitizedNotes} `;
+  framingPrompt += "Studio lighting, professional TV production quality. The host should be animated and expressive.";
+
+  console.log("[workflow:frame-chain] Generating anchor clip with reference image...");
+  const framingResult = await generateVideoClip(framingPrompt, refSlug ?? undefined);
+  console.log("[workflow:frame-chain] Anchor clip generated:", framingResult.localPath);
+
+  const firstFramePath = await extractFrame(framingResult.localPath, 0);
+  const lastFramePath = await extractFrame(framingResult.localPath, 7.5);
+  console.log("[workflow:frame-chain] Frames extracted — first:", firstFramePath, "last:", lastFramePath);
+
+  await writeToStream(progress, { type: "completed", step: "frame-chain" });
+
+  return { useFrameChaining: true, firstFramePath, lastFramePath, framingClipPath: framingResult.localPath, refImageSlug: refSlug };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Step 3b: Create Clip Records
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function createClipRecordsStep(
+  progress: WritableStream<ProgressEvent>,
+  showId: string,
+): Promise<string[]> {
+  "use step";
+
+  const { eq } = await import("drizzle-orm");
+  const { db, schema } = await getDb();
+
+  await writeToStream(progress, { type: "current", step: "generate-clips" });
+  await db.update(schema.generatedShows)
+    .set({ status: "generating" })
+    .where(eq(schema.generatedShows.id, showId));
 
   const show = await db.query.generatedShows.findFirst({
     where: eq(schema.generatedShows.id, showId),
@@ -347,49 +428,7 @@ async function frameChainAndGenerateClipsStep(
 
   const segments = (show.transcriptSegments ?? []) as TranscriptSegment[];
   const hosts = template.hosts as Array<{ name: string; personality: string; position?: string }>;
-  const refImageSlug = referenceImageSlug(template.referenceImageUrl);
 
-  let firstFramePath: string | null = null;
-  let lastFramePath: string | null = null;
-  let framingClipPath: string | null = null;
-
-  // ── Frame chaining: generate anchor clip + extract frames ──────────
-  if (show.useFrameChaining) {
-    await writeToStream(progress, { type: "current", step: "frame-chain" });
-    await db.update(schema.generatedShows)
-      .set({ status: "framing" })
-      .where(eq(schema.generatedShows.id, showId));
-
-    const sanitizedNotes = sanitizeNotesForVeo(template.notes ?? "");
-    let framingPrompt = "A professional late-night talk show set. ";
-    if (template.showType === "conversation") {
-      framingPrompt += "Two hosts sit behind a news desk with a world map graphic behind them. The hosts are having an animated conversation. ";
-    } else {
-      framingPrompt += "A single host behind a desk with a colorful graphic behind them. The host is delivering a monologue. ";
-    }
-    framingPrompt += `Style: ${sanitizedNotes} `;
-    framingPrompt += "Studio lighting, professional TV production quality. The host should be animated and expressive.";
-
-    console.log("[workflow:frame-chain] Generating anchor clip with reference image...");
-    const framingResult = await generateVideoClip(framingPrompt, refImageSlug ?? undefined);
-    framingClipPath = framingResult.localPath;
-    console.log("[workflow:frame-chain] Anchor clip generated:", framingClipPath);
-
-    // Extract first and last frames
-    firstFramePath = await extractFrame(framingClipPath, 0);
-    lastFramePath = await extractFrame(framingClipPath, 7.5); // near end of 8s clip
-    console.log("[workflow:frame-chain] Frames extracted — first:", firstFramePath, "last:", lastFramePath);
-
-    await writeToStream(progress, { type: "completed", step: "frame-chain" });
-  }
-
-  // ── Generate content clips ─────────────────────────────────────────
-  await writeToStream(progress, { type: "current", step: "generate-clips" });
-  await db.update(schema.generatedShows)
-    .set({ status: "generating" })
-    .where(eq(schema.generatedShows.id, showId));
-
-  // Create video_clips records
   const clipRecords = segments.map((seg, i) => ({
     showId,
     clipIndex: i,
@@ -405,77 +444,144 @@ async function frameChainAndGenerateClipsStep(
     orderBy: (vc, { asc }) => [asc(vc.clipIndex)],
   });
 
-  console.log("[workflow:generate-clips] Generating", clips.length, "clips sequentially...",
-    show.useFrameChaining ? "(interpolation mode)" : "(reference image mode)");
+  console.log("[workflow:generate-clips] Created", clips.length, "clip records");
+  return clips.map(c => c.id);
+}
 
-  let successCount = 0;
-  let failCount = 0;
+// ─────────────────────────────────────────────────────────────────────────────
+// Step 3c: Generate a Single Clip
+// ─────────────────────────────────────────────────────────────────────────────
 
-  for (const clip of clips) {
-    console.log("[workflow:generate-clips] Starting clip", clip.clipIndex);
-    await db.update(schema.videoClips)
-      .set({ status: "generating" })
-      .where(eq(schema.videoClips.id, clip.id));
+async function generateSingleClipStep(
+  showId: string,
+  clipId: string,
+  firstFramePath: string | null,
+  lastFramePath: string | null,
+  useFrameChaining: boolean,
+  refImageSlug: string | null,
+): Promise<void> {
+  "use step";
 
-    const segment = segments[clip.clipIndex];
-    let currentPrompt = clip.prompt;
-    let attempts = 0;
-    const maxRAIRetries = 2;
-    let succeeded = false;
+  const { eq } = await import("drizzle-orm");
+  const { db, schema } = await getDb();
+  const { generateVideoClip, generateVideoClipInterpolated, VeoRAIFilterError, VeoQuotaExhaustedError } = await import("@/app/lib/veo");
 
-    while (attempts <= maxRAIRetries && !succeeded) {
-      try {
-        let result;
+  const clip = await db.query.videoClips.findFirst({
+    where: eq(schema.videoClips.id, clipId),
+  });
+  if (!clip) throw new Error(`Clip ${clipId} not found`);
 
-        if (show.useFrameChaining && firstFramePath && lastFramePath) {
-          result = await generateVideoClipInterpolated(currentPrompt, firstFramePath, lastFramePath);
-        } else {
-          result = await generateVideoClip(currentPrompt, refImageSlug ?? undefined);
-        }
+  const show = await db.query.generatedShows.findFirst({
+    where: eq(schema.generatedShows.id, showId),
+  });
+  if (!show) throw new Error("Show not found");
 
-        console.log("[workflow:generate-clips] Clip", clip.clipIndex, "done, path:", result.localPath);
+  const template = await db.query.showTemplates.findFirst({
+    where: eq(schema.showTemplates.id, show.templateId),
+  });
+  if (!template) throw new Error("Template not found");
+
+  const segments = (show.transcriptSegments ?? []) as TranscriptSegment[];
+  const hosts = template.hosts as Array<{ name: string; personality: string; position?: string }>;
+  const segment = segments[clip.clipIndex];
+
+  console.log("[workflow:generate-clip] Starting clip", clip.clipIndex);
+  await db.update(schema.videoClips)
+    .set({ status: "generating" })
+    .where(eq(schema.videoClips.id, clip.id));
+
+  let currentPrompt = clip.prompt;
+  let attempts = 0;
+  const maxRAIRetries = 2;
+  let succeeded = false;
+  let currentRefImageSlug = refImageSlug; // mutable — dropped on likeness RAI errors
+
+  while (attempts <= maxRAIRetries && !succeeded) {
+    try {
+      let result;
+
+      if (useFrameChaining && firstFramePath && lastFramePath) {
+        result = await generateVideoClipInterpolated(currentPrompt, firstFramePath, lastFramePath);
+      } else {
+        result = await generateVideoClip(currentPrompt, currentRefImageSlug ?? undefined);
+      }
+
+      console.log("[workflow:generate-clip] Clip", clip.clipIndex, "done, path:", result.localPath);
+      await db.update(schema.videoClips)
+        .set({ status: "ready", videoUrl: result.localPath, prompt: currentPrompt })
+        .where(eq(schema.videoClips.id, clip.id));
+      succeeded = true;
+    } catch (err) {
+      // Quota exhaustion — fail immediately, no retries can help
+      if (err instanceof VeoQuotaExhaustedError) {
+        console.error("[workflow:generate-clip] Clip", clip.clipIndex, "QUOTA EXHAUSTED — failing fast");
         await db.update(schema.videoClips)
-          .set({ status: "ready", videoUrl: result.localPath, prompt: currentPrompt })
+          .set({ status: "failed", error: "Veo quota exhausted — check billing/plan limits" })
           .where(eq(schema.videoClips.id, clip.id));
-        successCount++;
-        succeeded = true;
-      } catch (err) {
-        const { VeoRAIFilterError } = await import("@/app/lib/veo");
-        if (err instanceof VeoRAIFilterError && attempts < maxRAIRetries && segment) {
-          attempts++;
-          console.warn("[workflow:generate-clips] Clip", clip.clipIndex,
-            "RAI filtered, revising text via Gemini (attempt", attempts, "/", maxRAIRetries, ")");
+        break;
+      }
 
-          // Ask Gemini to revise the segment text to avoid the filter
-          const revisedText = await reviseSegmentText(segment.text, err.reasons);
-          console.log("[workflow:generate-clips] Revised text:", revisedText);
+      if (err instanceof VeoRAIFilterError && attempts < maxRAIRetries && segment) {
+        attempts++;
 
-          // Rebuild prompt with revised text
-          currentPrompt = buildVeoPrompt(
-            { ...segment, text: revisedText },
-            hosts, template.showType, template.notes ?? "",
-          );
-
-          // Update the transcript segment in the DB so the displayed
-          // transcript matches what Veo actually generates audio for
-          segments[clip.clipIndex] = { ...segment, text: revisedText };
-          await db.update(schema.generatedShows)
-            .set({ transcriptSegments: segments })
-            .where(eq(schema.generatedShows.id, showId));
-        } else {
-          const message = err instanceof Error ? err.message : "Clip generation failed";
-          console.error("[workflow:generate-clips] Clip", clip.clipIndex, "FAILED:", message);
-          await db.update(schema.videoClips)
-            .set({ status: "failed", error: message })
-            .where(eq(schema.videoClips.id, clip.id));
-          failCount++;
-          break;
+        // If the filter mentions likeness, drop the reference image on retries
+        const isLikenessError = err.reasons.some(r =>
+          r.toLowerCase().includes("likeness") || r.toLowerCase().includes("real people"),
+        );
+        if (isLikenessError && currentRefImageSlug) {
+          console.warn("[workflow:generate-clip] Dropping reference image (likeness filter), was:", currentRefImageSlug);
+          currentRefImageSlug = null;
         }
+
+        console.warn("[workflow:generate-clip] Clip", clip.clipIndex,
+          "RAI filtered, revising via Gemini (attempt", attempts, "/", maxRAIRetries, ")");
+
+        const revisedText = await reviseSegmentText(segment.text, err.reasons);
+        console.log("[workflow:generate-clip] Revised text:", revisedText);
+
+        currentPrompt = buildVeoPrompt(
+          { ...segment, text: revisedText },
+          hosts, template.showType, template.notes ?? "",
+        );
+
+        segments[clip.clipIndex] = { ...segment, text: revisedText };
+        await db.update(schema.generatedShows)
+          .set({ transcriptSegments: segments })
+          .where(eq(schema.generatedShows.id, showId));
+      } else {
+        const message = err instanceof Error ? err.message : "Clip generation failed";
+        console.error("[workflow:generate-clip] Clip", clip.clipIndex, "FAILED:", message);
+        await db.update(schema.videoClips)
+          .set({ status: "failed", error: message })
+          .where(eq(schema.videoClips.id, clip.id));
+        break;
       }
     }
   }
+}
 
-  // Update the display transcript if any segments were revised
+// ─────────────────────────────────────────────────────────────────────────────
+// Step 3d: Finalize Clips (check results, cleanup)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function finalizeClipsStep(
+  progress: WritableStream<ProgressEvent>,
+  showId: string,
+  anchorResult: AnchorClipResult,
+): Promise<void> {
+  "use step";
+
+  const { eq } = await import("drizzle-orm");
+  const { db, schema } = await getDb();
+  const { cleanupTempFiles } = await import("@/app/lib/stitch");
+
+  // Update display transcript with any revised segments
+  const show = await db.query.generatedShows.findFirst({
+    where: eq(schema.generatedShows.id, showId),
+  });
+  if (!show) throw new Error("Show not found");
+
+  const segments = (show.transcriptSegments ?? []) as TranscriptSegment[];
   const updatedTranscript = segments.map(s => `[${s.speaker}]: ${s.text}`).join("\n\n");
   await db.update(schema.generatedShows)
     .set({ transcript: updatedTranscript, transcriptSegments: segments })
@@ -483,15 +589,31 @@ async function frameChainAndGenerateClipsStep(
 
   // Clean up frame chaining temp files
   const filesToClean: string[] = [];
-  if (framingClipPath) filesToClean.push(framingClipPath);
-  if (firstFramePath) filesToClean.push(firstFramePath);
-  if (lastFramePath) filesToClean.push(lastFramePath);
+  if (anchorResult.framingClipPath) filesToClean.push(anchorResult.framingClipPath);
+  if (anchorResult.firstFramePath) filesToClean.push(anchorResult.firstFramePath);
+  if (anchorResult.lastFramePath) filesToClean.push(anchorResult.lastFramePath);
   if (filesToClean.length > 0) {
     cleanupTempFiles(filesToClean);
   }
 
+  // Check success/fail counts
+  const clips = await db.query.videoClips.findMany({
+    where: eq(schema.videoClips.showId, showId),
+  });
+  const successCount = clips.filter(c => c.status === "ready").length;
+  const failCount = clips.filter(c => c.status === "failed").length;
+
   if (successCount === 0) {
-    throw new Error("All video clips failed to generate");
+    // Mark show as failed directly — no point in the workflow engine retrying
+    // this step since clip generation already happened in previous steps
+    const failedClips = clips.filter(c => c.status === "failed");
+    const errorDetails = failedClips.map(c => c.error).filter(Boolean).join("; ");
+    const errorMessage = `All ${clips.length} video clips failed to generate. Errors: ${errorDetails || "unknown"}`;
+    console.error("[workflow:finalize]", errorMessage);
+    await db.update(schema.generatedShows)
+      .set({ status: "failed", error: errorMessage })
+      .where(eq(schema.generatedShows.id, showId));
+    throw new Error(errorMessage);
   }
 
   if (failCount > 0) {
@@ -627,51 +749,7 @@ async function stitchStep(
   let stitchedPath = await stitchClips(clipPaths);
   console.log("[workflow:stitch] Stitched output:", stitchedPath);
 
-  // When using open-source models (Colab), videos are silent.
-  // Generate TTS audio and overlay it onto the stitched video.
-  const { env } = await import("@/app/lib/env");
-  if (env.COLAB_API_BASE_URL) {
-    console.log("[workflow:stitch] Colab mode detected — generating TTS audio overlay...");
-    try {
-      const { generateTts } = await import("@/app/lib/tts");
-      const { overlayAudio } = await import("@/app/lib/stitch");
-      const fsNode = await import("node:fs");
-      const pathNode = await import("node:path");
-      const os = await import("node:os");
 
-      // Build the full transcript text from segments
-      const segments = (show.transcriptSegments ?? []) as Array<{ speaker: string; text: string }>;
-      const fullTranscript = segments.map(s => s.text).join(". ");
-
-      if (fullTranscript.trim().length > 0) {
-        // Generate TTS audio
-        const template = await db.query.showTemplates.findFirst({
-          where: eq(schema.showTemplates.id, show.templateId),
-        });
-        const hosts = ((template?.hosts ?? []) as Array<{ name: string; voiceName?: string }>)
-          .map(h => ({ name: h.name, voiceName: h.voiceName ?? "Kore" }));
-
-        const audioBuffer = await generateTts(fullTranscript, hosts);
-
-        // Save audio to temp file
-        const tmpDir = pathNode.join(os.tmpdir(), "interdimensional-cable");
-        fsNode.mkdirSync(tmpDir, { recursive: true });
-        const audioPath = pathNode.join(tmpDir, `tts-${showId}.wav`);
-        fsNode.writeFileSync(audioPath, audioBuffer);
-        console.log("[workflow:stitch] TTS audio generated:", audioPath, `(${audioBuffer.length} bytes)`);
-
-        // Overlay audio onto stitched video
-        const mergedPath = await overlayAudio(stitchedPath, audioPath);
-        console.log("[workflow:stitch] Audio overlaid:", mergedPath);
-
-        // Clean up intermediate files
-        cleanupTempFiles([stitchedPath, audioPath]);
-        stitchedPath = mergedPath;
-      }
-    } catch (ttsErr) {
-      console.warn("[workflow:stitch] TTS overlay failed, continuing with silent video:", ttsErr);
-    }
-  }
 
   // Store stitched path temporarily (will be used in upload step)
   await db.update(schema.generatedShows)

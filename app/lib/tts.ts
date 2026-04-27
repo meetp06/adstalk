@@ -125,11 +125,6 @@ export async function generateTts(
     ? await translateTranscript(transcript, langName)
     : transcript;
 
-  if (env.COLAB_API_BASE_URL) {
-    console.log("[colab] Routing TTS request to custom Colab endpoint...");
-    return await generateTtsColab(textToSpeak, hosts, targetLang);
-  }
-
   const client = getClient();
 
   const speechConfig = hosts.length > 1
@@ -174,49 +169,4 @@ export async function generateTts(
   console.log("[tts] WAV encoded:", wav.length, "bytes");
 
   return wav;
-}
-
-/**
- * Fallback to custom Colab API for TTS generation.
- * Expects the API to accept `{ text, hosts, targetLang }` and return a base64 encoded WAV string 
- * or direct binary audio. Adjust to your specific API structure.
- */
-async function generateTtsColab(
-  text: string,
-  hosts: TtsHost[],
-  targetLang?: string
-): Promise<Buffer> {
-  const body = {
-    text,
-    hosts,
-    targetLang
-  };
-
-  const response = await fetch(`${env.COLAB_API_BASE_URL}/generate-tts`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(env.COLAB_API_KEY ? { "Authorization": `Bearer ${env.COLAB_API_KEY}` } : {})
-    },
-    body: JSON.stringify(body)
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Colab TTS API error: ${response.status} ${errText}`);
-  }
-
-  const data = await response.json() as { audioBase64?: string; audioUrl?: string };
-  
-  if (data.audioBase64) {
-    return Buffer.from(data.audioBase64, "base64");
-  } 
-  
-  if (data.audioUrl) {
-    const audioRes = await fetch(data.audioUrl);
-    const audioBuf = await audioRes.arrayBuffer();
-    return Buffer.from(audioBuf);
-  }
-
-  throw new Error("Colab TTS API didn't return audioBase64 or audioUrl.");
 }

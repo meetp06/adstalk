@@ -57,12 +57,12 @@ describe("veo", () => {
 
       expect(mockGenerateContent).toHaveBeenCalledWith(
         expect.objectContaining({
-          model: "gemini-3-flash-preview",
+          model: "gemini-2.5-flash",
           contents: [{ role: "user", parts: [{ text: "Research AI" }] }],
           config: expect.objectContaining({
             temperature: 0.9,
             maxOutputTokens: 8192,
-            thinkingConfig: { thinkingLevel: "HIGH" },
+            systemInstruction: { parts: [{ text: "You are a researcher" }] },
           }),
         }),
       );
